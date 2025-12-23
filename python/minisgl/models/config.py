@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict
 
-from transformers import LlamaConfig
+from transformers import PretrainedConfig 
 
 
 @dataclass(frozen=True)
@@ -15,8 +15,10 @@ class RotaryConfig:
     scaling: Dict[str, float] | None
 
 
-@dataclass(frozen=True)
+@dataclass
 class ModelConfig:
+    """Flexible configuration for transformer models."""
+    # Required fields
     num_layers: int
     num_qo_heads: int
     num_kv_heads: int
@@ -30,11 +32,13 @@ class ModelConfig:
     tie_word_embeddings: bool
 
     @classmethod
-    def from_hf(cls, config: LlamaConfig) -> ModelConfig:
+    def from_hf(cls, config: PretrainedConfig) -> ModelConfig:
         num_kv_heads = getattr(config, "num_key_value_heads", config.num_attention_heads)
         head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
         tie_word_embeddings = getattr(config, "tie_word_embeddings", False)
-        return cls(
+
+        # Create instance with required fields
+        instance = cls(
             num_layers=config.num_hidden_layers,
             num_qo_heads=config.num_attention_heads,
             num_kv_heads=num_kv_heads,
@@ -53,3 +57,17 @@ class ModelConfig:
                 scaling=getattr(config, "rope_scaling", None),
             ),
         )
+
+        # Dynamically add any additional attributes from HF config
+        # Skip private attrs, methods, and already-set fields
+        for attr_name in dir(config):
+            if (not attr_name.startswith('_') and
+                attr_name not in instance.__dict__.keys() and
+                not callable(getattr(config, attr_name))):
+                try:
+                    value = getattr(config, attr_name)
+                    setattr(instance, attr_name, value)
+                except:
+                    pass
+
+        return instance

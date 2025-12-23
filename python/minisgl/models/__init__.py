@@ -15,6 +15,10 @@ def create_model(model_path: str, model_config: ModelConfig) -> BaseLLMModel:
         from .qwen3 import Qwen3ForCausalLM
 
         return Qwen3ForCausalLM(model_config)
+    elif "dream" in model_name:
+        from .dream import DreamForDiffusionLM
+
+        return DreamForDiffusionLM(model_config)
     else:
         raise ValueError(f"Unsupported model: {model_path}")
 

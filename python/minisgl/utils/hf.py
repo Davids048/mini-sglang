@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 def _load_config(model_path: str) -> Any:
     from transformers import AutoConfig
 
-    return AutoConfig.from_pretrained(model_path)
+    return AutoConfig.from_pretrained(model_path, trust_remote_code=True)
 
 
 def cached_load_hf_config(model_path: str) -> LlamaConfig:
