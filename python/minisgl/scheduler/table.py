@@ -5,7 +5,10 @@ class TableManager:
     def __init__(self, max_running_reqs: int, page_table: torch.Tensor) -> None:
         self._max_running_reqs = max_running_reqs
         self._free_slots = list(range(max_running_reqs))
+
+        # The page table stores the page idx of req i at token j
         self.page_table = page_table
+        # The token pool stores the token id of req i at token j
         self.token_pool = torch.empty_like(page_table, dtype=torch.int32)
 
     @property

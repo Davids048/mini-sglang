@@ -94,6 +94,11 @@ _ROPE_DEVICE: torch.device | None = None
 
 
 def set_rope_device(device: torch.device):
+    # Set the rope device in engine before rope is accessed. At this point, the 
+    # other parts of the model are not loaded yet -- they are on the meta device 
+    # for memory efficiency. However, ROPE cannot use meta device, as it needs 
+    # to perform actual numerical calculation during init (not just store shape). 
+    # Thus we need to set the actual device where ROPE will be instantiated.
     global _ROPE_DEVICE
     _ROPE_DEVICE = device
 

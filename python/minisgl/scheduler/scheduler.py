@@ -154,6 +154,7 @@ class Scheduler(SchedulerIOMixin):
 
     def _process_one_msg(self, msg: BaseBackendMsg) -> None:
         if isinstance(msg, BatchBackendMsg):
+            # process a batch of multiple msgs. (For efficient transmission over ZMQ.)
             for msg in msg.data:
                 self._process_one_msg(msg)
         elif isinstance(msg, ExitMsg):
@@ -166,6 +167,7 @@ class Scheduler(SchedulerIOMixin):
                     f"Input sequence len {input_len} exceeds {max_seq_len}, "
                     f"request {msg.uid} is dropped."
                 )
+            # Make sure the request fits into the engine's max seq len.
             max_output_len = max_seq_len - input_len
             if msg.sampling_params.max_tokens > max_output_len:
                 msg.sampling_params.max_tokens = max_output_len
@@ -220,7 +222,7 @@ class Scheduler(SchedulerIOMixin):
         batch, sample_args = forward_input.batch, forward_input.sample_args
         forward_output = self.engine.forward_batch(batch, sample_args)
         self._write_token_ids(forward_input, forward_output)
-        self.decode_manager.add_reqs(forward_input.batch.reqs)
+        self.decode_manager.add_reqs(forward_input.batch.reqs) # <-- always add to decode manager's list. same for prefill and decode.
         return forward_output
 
     def run_when_idle(self) -> None:

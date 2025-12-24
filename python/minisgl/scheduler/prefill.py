@@ -36,7 +36,7 @@ class PrefillAdder:
     table_manager: TableManager
 
     def _try_allocate_one(self, req: PendingReq) -> Tuple[BaseCacheHandle, int] | None:
-        if self.table_manager.available_size == 0:
+        if self.table_manager.available_size == 0: # <-- reached max number of request the system can handle
             return None
 
         handle, match_indices = self.cache_manager.match_req(req)
@@ -45,13 +45,16 @@ class PrefillAdder:
         extend_len = req.input_len - cached_len
         estimated_len = extend_len + req.output_len
 
+        # self.reserved_size is the estimated size required to handle currently running decode requests.
+        # Both this prefill and running decodes will need available postions to cache soon.
         if estimated_len + self.reserved_size > self.cache_manager.available_size:
             return None
         self.cache_manager.lock(handle)
+        # Handle possible race condition: available size changed during locking. 
         if estimated_len + self.reserved_size > self.cache_manager.available_size:
             return self.cache_manager.unlock(handle)
 
-        table_idx = self.table_manager.allocate()
+        table_idx = self.table_manager.allocate() # <-- specific to req.
         if cached_len > 0:  # NOTE: set the cached part
             device_ids = self.table_manager.token_pool[table_idx][:cached_len]
             page_entry = self.table_manager.page_table[table_idx][:cached_len]
@@ -145,6 +148,7 @@ class PrefillManager:
                 break  # We cannot add more requests
         if len(reqs) == 0:
             return None
+        # chunked list is added into pending first, ensure the chunked req have priority in next round's scheduling. 
         self.pending_list = chunked_list + self.pending_list[len(reqs) :]
         return Batch(reqs=reqs, phase="prefill")
 

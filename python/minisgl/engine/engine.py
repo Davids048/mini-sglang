@@ -46,7 +46,7 @@ class Engine:
         self.dtype = config.dtype
 
         self.tp_cpu_group = self._init_communication(config)
-        init_free_memory = self._sync_get_memory()[1]
+        init_free_memory = self._sync_get_memory()[1] # <-- [1]: using the max free mem across TP ranks.
         logger.info_rank0(f"Free memory before loading model: {mem_GB(init_free_memory)}")
 
         # load model and determine number of pages
@@ -54,7 +54,8 @@ class Engine:
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_path, config.model_config)
         self.model.load_state_dict(self._load_weight_state_dict(config))
-        self.num_pages = self.dummy_page = self._determine_num_pages(init_free_memory, config)
+        # dummy page: Used to pad a batch to a captured batch size to make it replayable in CUDA graph.
+        self.num_pages = self.dummy_page = self._determine_num_pages(init_free_memory, config) 
         self.kv_cache = create_kvcache(
             num_layers=self.model_config.num_layers,
             num_kv_heads=self.model_config.num_kv_heads,
@@ -75,6 +76,7 @@ class Engine:
             config.attention_backend,
             self.page_table,
         )
+        # Set a global context.
         self.ctx = Context(
             page_size=1,
             kv_cache=self.kv_cache,

@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from minisgl.models import ModelConfig
 
 
-@dataclass(frozen=True)
+@dataclass
 class EngineConfig:
     model_path: str
     tp_info: DistributedInfo
@@ -28,6 +28,9 @@ class EngineConfig:
     use_pynccl: bool = True
     max_seq_len_override: int | None = None
     num_page_override: int | None = None  # if not None, will override the number of pages
+
+    # DLLM setups
+    dllm_algorithm: str | None = None
 
     @cached_property
     def hf_config(self):

@@ -10,8 +10,10 @@ from minisgl.distributed import DistributedInfo
 from minisgl.scheduler import SchedulerConfig
 from minisgl.utils import cached_load_hf_config, init_logger
 
+logger = init_logger(__name__)
 
-@dataclass(frozen=True)
+# @dataclass(frozen=True)
+@dataclass
 class ServerArgs(SchedulerConfig):
     server_host: str = "127.0.0.1"
     server_port: int = 1919
@@ -229,6 +231,7 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     del kwargs["tensor_parallel_size"]
 
     result = ServerArgs(**kwargs)
-    logger = init_logger(__name__)
-    logger.info(f"Parsed arguments:\n{result}")
+    import pprint
+    result_repr = pprint.pformat(result)
+    logger.info(f"Parsed arguments:\n{result_repr}")
     return result, run_shell
