@@ -113,6 +113,10 @@ class Engine:
             dummy_req=self.dummy_req,
         )
 
+        # DLLM 
+        self.dllm_config = config.dllm_config
+
+
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
         if config.tp_info.size == 1 or config.use_pynccl:
             torch.distributed.init_process_group(

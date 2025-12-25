@@ -52,6 +52,43 @@ class ServerArgs(SchedulerConfig):
     def distributed_addr(self) -> str:
         return f"tcp://127.0.0.1:{self.server_port + 1}"
 
+    def __post_init__(self) -> None:
+        self._handle_dllm_inference()
+
+    # Copied and modified from sglang, removed pp and modified disable_cuda_graph.
+    def _handle_dllm_inference(self) -> None:
+        from minisgl.env import ENV
+        if self.dllm_algorithm is None:
+            return
+
+        from minisgl.dllm import create_dllm_config
+        self.dllm_config = create_dllm_config(self)
+
+        # SGLang has an option, `disable_cuda_graph`, but mini-sglang does not.
+        # hack: CUDA graph not supported for DLLM yet. Disabled by making can_run_cuda_graph always result in false.
+        logger.warning(
+            "CUDA graph not supported for DLLM yet. Disabled for now."
+        )
+        self.cuda_graph_max_bs = -1 
+
+        if self.attention_backend != "fi":
+            logger.warning(
+                "Attention backend is set to flashinfer because of enabling cuda graph in diffusion LLM inference"
+            )
+            self.attention_backend = "fi"
+
+        if not ENV.DISABLE_OVERLAP_SCHEDULING:
+            logger.warning(
+                "Overlap schedule is disabled because of using diffusion LLM inference"
+            )
+            self.disable_overlap_schedule = True
+
+        if self.cache_type == "radix":
+            logger.warning(
+                "Radix cache is disabled because of using diffusion LLM inference"
+            )
+            self.cache_type = "naive" 
+
 
 def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bool]:
     """
@@ -198,6 +235,13 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
         "--shell-mode",
         action="store_true",
         help="Run the server in shell mode.",
+    )
+
+    parser.add_argument(
+        "--dllm-algorithm",
+        type=str,
+        choices=["d3llm"],
+        help="The diffusion language model denoising method to use."
     )
 
     # Parse arguments
