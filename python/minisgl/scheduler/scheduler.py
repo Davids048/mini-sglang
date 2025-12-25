@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAlias
 
+from minisgl.dllm import create_dllm_config, get_global_dllm_config, set_global_dllm_config
 import torch
 import torch.nn.functional as F
 from minisgl.core import Batch, Req
@@ -107,8 +108,8 @@ class Scheduler(SchedulerIOMixin):
         self.token_pool = self.table_manager.token_pool
         self.prefill_budget = config.max_extend_tokens
 
-        # DLLM
-        self.dllm_config = config.dllm_config
+        # DLLM Setup
+        set_global_dllm_config(create_dllm_config(config))
 
 
     def _process_last_data(

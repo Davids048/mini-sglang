@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, List
 
-from minisgl.dllm.config import BaseDLLMConfig
 import torch
 from minisgl.distributed import DistributedInfo
 from minisgl.utils import cached_load_hf_config
@@ -30,9 +29,8 @@ class EngineConfig:
     max_seq_len_override: int | None = None
     num_page_override: int | None = None  # if not None, will override the number of pages
 
-    # DLLM setups
+    # DLLM CONFIG
     dllm_algorithm: str | None = None
-    dllm_config: BaseDLLMConfig | None = None
 
     @cached_property
     def hf_config(self):

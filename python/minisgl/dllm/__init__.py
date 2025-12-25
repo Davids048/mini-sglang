@@ -5,17 +5,17 @@ from typing import TYPE_CHECKING
 from .config import BaseDLLMConfig, D3LLMConfig
 
 if TYPE_CHECKING:
-    from minisgl.server.args import ServerArgs
+    from minisgl.scheduler.config import SchedulerConfig
 
 
-def create_dllm_config(server_args: ServerArgs) -> BaseDLLMConfig:
+def create_dllm_config(config: SchedulerConfig) -> BaseDLLMConfig:
     """
     Factory function to create DLLM config based on algorithm name.
     """
-    algorithm = server_args.dllm_algorithm
+    algorithm = config.dllm_algorithm
 
-    assert server_args.hf_config.architectures is not None
-    archi = server_args.hf_config.architectures[0]
+    assert config.hf_config.architectures is not None
+    archi = config.hf_config.architectures[0]
     mask_id = -1
     match archi:
         case "DreamModel":
@@ -30,4 +30,27 @@ def create_dllm_config(server_args: ServerArgs) -> BaseDLLMConfig:
             raise ValueError(f"Unknown DLLM algorithm: {algorithm}")
 
 
-__all__ = ["BaseDLLMConfig", "D3LLMConfig", "create_dllm_config"]
+_GLOBAL_DLLM_CONFIG: BaseDLLMConfig | None = None
+
+
+def set_global_dllm_config(config: BaseDLLMConfig):
+    global _GLOBAL_DLLM_CONFIG 
+    assert _GLOBAL_DLLM_CONFIG is None, "Global dllm config is already set"
+    _GLOBAL_DLLM_CONFIG = config
+
+
+def get_global_dllm_config() -> BaseDLLMConfig:
+    assert _GLOBAL_DLLM_CONFIG is not None, "Global context is not set"
+    return _GLOBAL_DLLM_CONFIG 
+
+def is_dllm() -> bool:
+    return _GLOBAL_DLLM_CONFIG is not None
+
+__all__ = [
+    "BaseDLLMConfig",
+    "D3LLMConfig",
+    "create_dllm_config",
+    "set_global_dllm_config",
+    "get_global_dllm_config",
+    "is_dllm",
+]

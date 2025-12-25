@@ -113,8 +113,6 @@ class Engine:
             dummy_req=self.dummy_req,
         )
 
-        # DLLM 
-        self.dllm_config = config.dllm_config
 
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:

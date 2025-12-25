@@ -61,9 +61,6 @@ class ServerArgs(SchedulerConfig):
         if self.dllm_algorithm is None:
             return
 
-        from minisgl.dllm import create_dllm_config
-        self.dllm_config = create_dllm_config(self)
-
         # SGLang has an option, `disable_cuda_graph`, but mini-sglang does not.
         # hack: CUDA graph not supported for DLLM yet. Disabled by making can_run_cuda_graph always result in false.
         logger.warning(
