@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .config import BaseDLLMConfig, D3LLMConfig
+from .req import DLLMReq
 
 if TYPE_CHECKING:
     from minisgl.scheduler.config import SchedulerConfig
@@ -53,4 +54,5 @@ __all__ = [
     "set_global_dllm_config",
     "get_global_dllm_config",
     "is_dllm",
+    "DLLMReq",
 ]
