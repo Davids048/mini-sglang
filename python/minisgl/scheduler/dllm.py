@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Tuple
 
-import torch
-from minisgl.core import Batch, Req
+from minisgl.dllm.req import DLLMReq
+from minisgl.core import Batch
 from minisgl.utils import init_logger
 
 from .utils import PendingReq
@@ -14,23 +14,14 @@ if TYPE_CHECKING:
     from minisgl.message import UserMsg
 
     from .cache import CacheManager
-    from .decode import DecodeManager
     from .table import TableManager
 
 logger = init_logger(__name__)
 
 
-class ChunkedReq(Req):
-    def append_host(self, next_token: torch.Tensor) -> None:
-        raise NotImplementedError("ChunkedReq should be sampled")
-
-    def can_decode(self) -> bool:
-        return False
-
-
 # Adapted from Prefill adder in minisgl/scheduler/prefill.py
 @dataclass
-class PrefillAdder:
+class DLLMAdder:
     token_budget: int
     reserved_size: int
     cache_manager: CacheManager
@@ -61,63 +52,57 @@ class PrefillAdder:
 
         return handle, table_idx
 
-    def _add_one_req(
+    def _add_one_dllm_req(
         self,
-        pending_req: PendingReq,
+        req: DLLMReq,
         cache_handle: BaseCacheHandle,
         table_idx: int,
         cached_len: int,
-    ) -> Req:
-        remain_len = pending_req.input_len - cached_len
-        chunk_size = min(self.token_budget, remain_len)
-        is_chunked = chunk_size < remain_len
-        CLS = ChunkedReq if is_chunked else Req
-        self.token_budget -= chunk_size
-        self.reserved_size += remain_len + pending_req.output_len
-        # NOTE: update the tokens ids only; new pages will be allocated in the scheduler
-        _slice = slice(cached_len, cached_len + chunk_size)
-        device_ids = self.table_manager.token_pool[table_idx][_slice]
-        device_ids.copy_(pending_req.input_ids[_slice].pin_memory(), non_blocking=True)
-        return CLS(
-            input_ids=pending_req.input_ids[: cached_len + chunk_size],
-            table_idx=table_idx,
-            cached_len=cached_len,
-            output_len=pending_req.output_len,
-            uid=pending_req.uid,
-            cache_handle=cache_handle,
-            sampling_params=pending_req.sampling_params,
-        )
+    ) -> DLLMReq:
+        """Build the input for the next round. For AR chunked prefill, this input is inferred from the input length and cached length. For DLLM this is more complicated. DLLM it is inferred from the current state of the request."""
+        # I cannot make a new Req, instead, I neeed to keep the DLLM req.
+        return req 
 
-    def try_add_one(self, pending_req: PendingReq) -> Req | None:
+
+    def try_add_one(self, req: PendingReq | DLLMReq) -> DLLMReq | None:
         if self.token_budget <= 0:
             return None
 
-        if chunked_req := pending_req.chunked_req:
-            return self._add_one_req(
-                pending_req=pending_req,
-                cache_handle=chunked_req.cache_handle,
-                table_idx=chunked_req.table_idx,
-                cached_len=chunked_req.cached_len,
+        if isinstance(req, DLLMReq):
+            return self._add_one_dllm_req(
+                req=req,
+                cache_handle=req.cache_handle,
+                table_idx=req.table_idx,
+                cached_len=req.cached_len,
             )
 
-        if resource := self._try_allocate_one(pending_req):
+        # brand new request.
+        if resource := self._try_allocate_one(req):
             cache_handle, table_idx = resource
-            return self._add_one_req(
-                pending_req=pending_req,
+            dllm_req = DLLMReq(
+                input_ids=req.input_ids,
+                table_idx=table_idx,
+                cached_len=cache_handle.cached_len,
+                output_len=req.output_len,
+                uid=req.uid,
+                cache_handle=cache_handle,
+                sampling_params=req.sampling_params,
+            )
+            return self._add_one_dllm_req(
+                req=dllm_req,
                 cache_handle=cache_handle,
                 table_idx=table_idx,
                 cached_len=cache_handle.cached_len,
             )
-
         return None
 
 
 @dataclass
-class PrefillManager:
+class DLLMManager:
     cache_manager: CacheManager
     table_manager: TableManager
-    decode_manager: DecodeManager
     pending_list: List[PendingReq] = field(default_factory=list)
+    running_dllm_list: List[DLLMReq] = field(default_factory=list)
 
     def add_one_req(self, req: UserMsg) -> None:
         self.pending_list.append(PendingReq(req.uid, req.input_ids, req.sampling_params))
@@ -127,27 +112,41 @@ class PrefillManager:
             return None
 
         # estimated offset due to in-flight decode
-        adder = PrefillAdder(
+        adder = DLLMAdder(
             token_budget=prefill_budget,
-            reserved_size=self.decode_manager.inflight_tokens,
+            reserved_size=sum(req.remain_len for req in self.running_dllm_list),  # TODO: This might need to change: not all the req in the running dllm list will be scheduled at the same time.
             cache_manager=self.cache_manager,
             table_manager=self.table_manager,
         )
-        reqs: List[Req] = []
-        chunked_list: List[PendingReq] = []
+        reqs: List[DLLMReq] = []
+
         for pending_req in self.pending_list:
             if req := adder.try_add_one(pending_req):
-                pending_req.chunked_req = None
-                if isinstance(req, ChunkedReq):
-                    pending_req.chunked_req = req
-                    chunked_list.append(pending_req)
                 reqs.append(req)
+                break # Fix to batch size = 1.
             else:
                 break  # We cannot add more requests
+        self.pending_list = self.pending_list[len(reqs):]
+
+        # if no pending req is added. Schedule Running DLLM Req.
+        for running_dllm_req in self.running_dllm_list:
+            if len(reqs) > 0: 
+                break # Fix to batch size == 1
+            if req := adder.try_add_one(running_dllm_req):
+                reqs.append(req)
+                break
+            else:
+                # TODO: Test this branch. Will running dllm req ever over subscribe resources?
+                break
+
         if len(reqs) == 0:
             return None
-        self.pending_list = chunked_list + self.pending_list[len(reqs) :]
-        return Batch(reqs=reqs, phase="prefill")
+
+        assert len(reqs) == 1 # Fixed to batch size = 1 for now.
+        assert isinstance(reqs[0], DLLMReq)
+        # Move scheduled req from pending to running. Add to end of running to ensure fairness (Round robin).
+        self.running_dllm_list = self.running_dllm_list[len(reqs):] + reqs 
+        return Batch(reqs=list(reqs), phase="prefill")
 
     @property
     def runnable(self) -> bool:
