@@ -30,6 +30,11 @@ class DetokenizeMsg(BaseTokenizerMsg):
     next_token: int
     finished: bool
 
+@dataclass
+class DLLMDetokenizeMsg(BaseTokenizerMsg):
+    uid: int
+    out_tokens: List[int] 
+    finished: bool
 
 @dataclass
 class TokenizeMsg(BaseTokenizerMsg):

@@ -31,7 +31,7 @@ def _next_power_of_2(n: int) -> int:
     return 1 << math.ceil(math.log2(n))
 
 
-logger = init_logger(__name__)
+logger = init_logger(__name__, suffix="fi")
 
 
 @dataclass
@@ -153,6 +153,7 @@ class FlashInferBackend(BaseAttnBackend):
                 non_blocking=True,
             )
         else:
+            from minisgl.dllm import is_dllm
             metadata.wrapper.plan(
                 qo_indptr=metadata.cu_seqlens_q_cpu,
                 paged_kv_indptr=metadata.cu_seqlens_k_cpu,
@@ -167,7 +168,7 @@ class FlashInferBackend(BaseAttnBackend):
                 q_data_type=metadata.dtype,
                 kv_data_type=metadata.dtype,
                 non_blocking=True,
-                causal=True,
+                causal=False if is_dllm() else True,
             )
 
     def _get_ones_cpu(self, bs: int) -> torch.Tensor:

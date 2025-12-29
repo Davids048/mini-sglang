@@ -3,6 +3,7 @@ from __future__ import annotations
 import multiprocessing as mp
 from typing import List
 
+from minisgl.message.tokenizer import DLLMDetokenizeMsg
 import torch
 from minisgl.message import (
     BaseBackendMsg,
@@ -64,7 +65,8 @@ def tokenize_worker(
 
             detokenize_msg = [m for m in pending_msg if isinstance(m, DetokenizeMsg)]
             tokenize_msg = [m for m in pending_msg if isinstance(m, TokenizeMsg)]
-            assert len(detokenize_msg) + len(tokenize_msg) == len(pending_msg)
+            dllm_detokenize_msg = [m for m in pending_msg if isinstance(m, DLLMDetokenizeMsg)]
+            assert len(detokenize_msg) + len(tokenize_msg) + len(dllm_detokenize_msg) == len(pending_msg)
             if len(detokenize_msg) > 0:
                 replies = detokenize_manager.detokenize(detokenize_msg)
                 batch_output = BatchFrontendMsg(
@@ -80,6 +82,24 @@ def tokenize_worker(
                 if len(batch_output.data) == 1:
                     batch_output = batch_output.data[0]
                 send_frontend.put(batch_output)
+
+            if len(dllm_detokenize_msg) > 0:
+                replies = detokenize_manager.dllm_detokenize(dllm_detokenize_msg)
+                batch_output = BatchFrontendMsg(
+                    data=[
+                        UserReply(
+                            uid=msg.uid,
+                            incremental_output=reply,
+                            finished=msg.finished,
+                        )
+                        for msg, reply in zip(dllm_detokenize_msg, replies, strict=True)
+                    ]
+                )
+                if len(batch_output.data) == 1:
+                    batch_output = batch_output.data[0]
+                send_frontend.put(batch_output)
+
+
 
             if len(tokenize_msg) > 0:
                 tensors = tokenize_manager.tokenize(tokenize_msg)

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, NamedTuple, NoReturn, Set, Tuple, TypeAlias
 
-from minisgl.dllm import create_dllm_config, get_global_dllm_config, set_global_dllm_config
+from minisgl.dllm import create_dllm_config, is_dllm, set_global_dllm_config
+from minisgl.message.tokenizer import DLLMDetokenizeMsg
 import torch
 import torch.nn.functional as F
 from minisgl.core import Batch, Req
@@ -18,6 +19,10 @@ from minisgl.message import (
 from minisgl.utils import init_logger
 from transformers import AutoTokenizer
 
+from minisgl.dllm.req import DLLMReq, DLLMReqStatus
+
+from .dllm import DLLMManager
+
 from .cache import CacheManager
 from .config import SchedulerConfig
 from .decode import DecodeManager
@@ -29,7 +34,7 @@ if TYPE_CHECKING:
     from minisgl.engine import BatchSamplingArgs, ForwardOutput
 
 
-logger = init_logger(__name__)
+logger = init_logger(__name__, suffix="Scheduler", level="DEBUG")
 
 
 def _make_2d_indices(table_2d: torch.Tensor, ranges: List[Tuple[int, int, int]]) -> torch.Tensor:
@@ -99,6 +104,9 @@ class Scheduler(SchedulerIOMixin):
         self.prefill_manager = PrefillManager(
             self.cache_manager, self.table_manager, self.decode_manager
         )
+        self.dllm_manager = DLLMManager(
+            self.cache_manager, self.table_manager
+        )
 
         self.tp_info = config.tp_info
         self.finished_reqs: Set[Req] = set()
@@ -108,13 +116,25 @@ class Scheduler(SchedulerIOMixin):
         self.token_pool = self.table_manager.token_pool
         self.prefill_budget = config.max_extend_tokens
 
+        logger.warning_rank0(f"{self.page_table.shape=}")
+
         # DLLM Setup
-        set_global_dllm_config(create_dllm_config(config))
+        if config.dllm_algorithm is not None:
+            set_global_dllm_config(create_dllm_config(config))
 
 
     def _process_last_data(
         self, last_data: ForwardData | None, ongoing_data: ForwardData | None
     ) -> None:
+        """
+        reply to DetokenizeMsg.
+        add new tokens to host tokens. 
+        find finished req.
+        free finished req's resources.
+        send results to front end.
+        """
+        if is_dllm():
+            return self._process_dllm_last_data(last_data, ongoing_data)
         if last_data is None:
             return
         batch, (_, next_tokens_cpu, copy_done) = last_data[0].batch, last_data[1]
@@ -157,6 +177,64 @@ class Scheduler(SchedulerIOMixin):
         self.finished_reqs.intersection_update(ongoing_reqs)
         self.send_result(reply)
 
+
+    def _process_dllm_last_data(
+        self,
+        last_data: ForwardData | None,
+        ongoing_data: ForwardData | None,
+    ) -> None:
+        """Handle finished req, send new decoded tokens back to detokenizer."""
+        if last_data is None:
+            return
+        batch, (_, out_tokens_cpu, copy_done) = last_data[0].batch, last_data[1]
+        copy_done.synchronize()
+        reply = BatchTokenizerMsg(data=[])
+
+        max_seq_len = self.engine.max_seq_len
+        cu_out_start = 0
+        for i, req in enumerate(batch.reqs):
+            if req in self.finished_reqs or isinstance(req, ChunkedReq):
+                continue
+
+            assert isinstance(req, DLLMReq)
+            cur_out_len = req.active_range[1] - req.active_range[0]
+            out_token_ids = out_tokens_cpu[cu_out_start : cu_out_start + cur_out_len] 
+            cu_out_start += cur_out_len
+
+            req.append_host(out_token_ids)
+            finished, updated_out_token_ids = req.update_block_states(self.eos_token_id)
+
+            out_tokens_list = updated_out_token_ids.tolist()
+            # finished = req.remain_len <= 0
+            # if not req.sampling_params.ignore_eos:
+            #     finished |= next_token == self.eos_token_id
+            # if req.device_len >= max_seq_len - 1:
+            #     finished = True
+            #     logger.warning_rank0(f"Request {req.uid} reached {max_seq_len = }, dropped.")
+            logger.debug_rank0(f"_process_dllm_last_data: before create reply: {out_tokens_list=}")
+            reply.data.append(DLLMDetokenizeMsg(uid=req.uid, out_tokens=out_tokens_list, finished=finished))
+
+            # mark a req as finished
+            if finished:
+                self.finished_reqs.add(req)
+                self.dllm_manager.remove_req(req)
+                logger.debug_rank0("Request %s is finished", req)
+
+        # free resources for finished but not ongoing reqs
+        ongoing_reqs = ongoing_data[0].batch.reqs if ongoing_data else []
+        for req in self.finished_reqs.difference(ongoing_reqs):
+            self.table_manager.free(req.table_idx)
+            self.cache_manager.free_and_cache_finished_req(
+                req.cache_handle,
+                req.host_ids[: req.cached_len],
+                self.page_table[req.table_idx, : req.cached_len],
+            )
+
+        # keep only ongoing reqs in the finished set
+        self.finished_reqs.intersection_update(ongoing_reqs)
+        self.send_result(reply)
+
+
     def _process_one_msg(self, msg: BaseBackendMsg) -> None:
         if isinstance(msg, BatchBackendMsg):
             # process a batch of multiple msgs. (For efficient transmission over ZMQ.)
@@ -180,6 +258,7 @@ class Scheduler(SchedulerIOMixin):
                     f"Adjust max_tokens to {max_output_len} for request {msg.uid}."
                 )
             self.prefill_manager.add_one_req(msg)
+            self.dllm_manager.add_one_req(msg)
         else:
             logger.error(f"Unknown message type: {type(msg)}")
             raise NotImplementedError
@@ -207,13 +286,58 @@ class Scheduler(SchedulerIOMixin):
             write_indices=write_indices,
         )
 
+    def _prepare_dllm_batch(self, batch: Batch) -> ForwardInput:
+        """Allocate new pages, set KV Cache overwrite, set read and write token locations."""
+        logger.debug_rank0(f"Preparing Scheduled dllm batch: {batch=}")
+
+        # D3LLM first forward will be a full forward. so all KV need to be allocated in the first round. Later rounds do not need to allocate pages. 
+        # Allocate new pages for reqs that are being processed for the first time. 
+        out_loc_list = []
+        for req in batch.reqs:
+            assert isinstance(req, DLLMReq)
+            if req.nfe == 0:
+                # allocate pages for first time processing req.
+                req_pages = self.cache_manager.allocate(req.extend_len)
+                page_indices = _make_2d_indices(
+                    self.token_pool, [(req.table_idx, req.cached_len, req.device_len)]
+                )
+                self.page_table.view(-1)[page_indices] = req_pages
+            else:
+                req_pages = self.page_table[req.table_idx][req.cached_len: req.device_len]
+            out_loc_list.append(req_pages) # TODO CHECK IF THIS IS RIGHT
+
+        batch.out_loc = torch.cat(out_loc_list)
+        if padding_size := self.engine.graph_runner.pad_batch(batch):
+            batch.out_loc = F.pad(batch.out_loc, (0, padding_size), value=self.engine.dummy_page)
+        load_indices = _make_2d_indices(
+            self.token_pool, [(r.table_idx, r.cached_len, r.device_len) for r in batch.reqs]
+        )
+        write_indices = _make_2d_indices(
+            self.token_pool, [(r.table_idx, r.active_range[0], r.active_range[1]) for r in batch.reqs]
+        )
+        self.engine.attn_backend.prepare_metadata(batch)
+        return ForwardInput(
+            batch=batch,
+            sample_args=self.engine.sampler.prepare(batch),
+            load_indices=load_indices,
+            write_indices=write_indices,
+        )
+
+
     def _schedule_next_batch(self) -> ForwardInput | None:
+        if is_dllm():
+            return self._schedule_dllm_next_batch()
+
         # TODO: support other policies: e.g. DECODE first
         batch = (
             self.prefill_manager.schedule_next_batch(self.prefill_budget)
             or self.decode_manager.schedule_next_batch()
         )
         return self._prepare_batch(batch) if batch else None
+
+    def _schedule_dllm_next_batch(self) -> ForwardInput | None:
+        batch = self.dllm_manager.schedule_next_batch(self.prefill_budget)
+        return self._prepare_dllm_batch(batch) if batch else None
 
     def _load_token_ids(self, input: ForwardInput) -> None:
         batch, load_indices = input.batch, input.load_indices

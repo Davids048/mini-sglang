@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List
 
+from minisgl.message.tokenizer import DLLMDetokenizeMsg
+from minisgl.utils.logger import init_logger
+
 if TYPE_CHECKING:
     from transformers import LlamaTokenizer
 
@@ -112,3 +115,27 @@ class DetokenizeManager:
                 del self.decode_map[msg.uid]
 
         return incremental_strs
+
+    def dllm_detokenize(self, msgs: List[DLLMDetokenizeMsg]) -> List[str]:
+        print("Using dllm detokenize")
+        full_texts : List[str] = []
+        full_ids = []
+        for msg in msgs:
+            if msg.uid not in self.decode_map:
+                self.decode_map[msg.uid] = DecodeStatus(
+                    decoded_ids=[],
+                    decoded_str="",
+                    read_offset=0,
+                    surr_offset=0,
+                    sent_offset=0,
+                )
+            s = self.decode_map[msg.uid]
+            s.decoded_ids = msg.out_tokens
+            full_ids.append(s.decoded_ids)
+            if msg.finished:
+                del self.decode_map[msg.uid]
+            
+        full_texts = self.tokenizer.batch_decode(full_ids)
+        print(f"{full_texts=}")
+        return full_texts 
+

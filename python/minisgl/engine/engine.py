@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Dict, NamedTuple, Tuple
 
+from minisgl.dllm.req import DLLMReq
 import torch
 from minisgl.attention import create_attention_backend
 from minisgl.core import Batch, Context, Req, set_global_ctx
@@ -16,7 +17,10 @@ from .config import EngineConfig
 from .graph import GraphRunner, get_free_memory, mem_GB
 from .sample import BatchSamplingArgs, Sampler
 
-logger = init_logger(__name__)
+from minisgl.dllm import is_dllm
+from minisgl.models.dream import DreamForDiffusionLM
+
+logger = init_logger(__name__, suffix="Engine", level="DEBUG")
 
 
 class ForwardOutput(NamedTuple):
@@ -198,6 +202,8 @@ class Engine:
         return min_free_memory, max_free_memory
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
+        if is_dllm():
+            return self.forward_dllm_batch(batch, args) 
         assert torch.cuda.current_stream() == self.stream
         with self.ctx.forward_batch(batch):
             if self.graph_runner.can_use_cuda_graph(batch):
@@ -214,6 +220,83 @@ class Engine:
         copy_done_event.record()
         return ForwardOutput(next_tokens_gpu, next_tokens_cpu, copy_done_event)
 
+    def forward_dllm_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
+        logger.debug_rank0(f"Forward dllm batch.")
+        assert torch.cuda.current_stream() == self.stream
+        with self.ctx.forward_batch(batch):
+            if self.graph_runner.can_use_cuda_graph(batch):
+                logits = self.graph_runner.replay(batch)
+            else:
+                logits = self.model.forward()
+
+        cu_seqlens = batch.attn_metadata.cu_seqlens_q_gpu
+        out_tokens_list = []
+        for i, req in enumerate(batch.reqs):
+            assert isinstance(req, DLLMReq)
+            start = cu_seqlens[i]
+            end = cu_seqlens[i + 1]
+            req_logits = logits[start : end] # S, VOCAB
+            if isinstance(self.model, DreamForDiffusionLM):
+                req_logits = torch.cat([req_logits[:1], req_logits[:-1]], dim=0)
+            import torch.nn.functional as F
+            p = F.softmax(req_logits.to(torch.float64), dim=-1) # S, VOCAB
+            entropy = - torch.sum(p * torch.log(p + 1e-12), dim=-1) # S,
+
+            x0 = None
+            if args.temperatures and args.temperatures[i].item() > 0:
+                temperature = args.temperatures[i].item()
+                p_temp = F.softmax(req_logits / temperature, dim=-1)
+                # x0 = torch.multinomial(p_temp.view(-1, p_temp.shape[-1]), 1).view(req_logits.shape[:2])
+                x0 = torch.multinomial(p_temp, 1).squeeze(-1).to(torch.int32)
+            else:
+                x0 = torch.argmax(req_logits, dim=-1).to(torch.int32) # S,
+
+            entropy_full = torch.full_like(req.host_ids, torch.inf, dtype=entropy.dtype, device=entropy.device) # Full S,
+            entropy_full[req.cached_len : req.device_len] = entropy
+
+            masked_locs = req.masked_locs.to(entropy.device) # FULL S
+            logger.debug_rank0(f"forward dllm: {masked_locs=}")
+            masked_locs[req.active_range[1]:] = 0 # ignore forwarded part after the active blocks.
+            transfer_locs = (entropy_full < req.config.accept_threshold) & masked_locs # FULL S
+            logger.debug_rank0(f"{masked_locs.sum().item()=} \n {transfer_locs.sum().item()=}")
+
+            # Ensure greedy unmask 1 token in 1st active block.
+            if req.active_start_bid is not None:
+                block_start = req.block_states[req.active_start_bid].start
+                block_end = req.block_states[req.active_start_bid].end
+                block_transfer = transfer_locs[block_start:block_end] # block S,
+                if not block_transfer.any():
+                    block_mask = masked_locs[block_start:block_end]
+                    block_entropy = entropy_full[block_start:block_end]
+                    block_entropy = torch.where(block_mask, block_entropy, torch.inf)
+                    best_offset = block_entropy.argmin()
+                    transfer_locs[block_start + best_offset] = True
+
+                    logger.debug_rank0(f"first active need to greedy decode. after: transfer count: {transfer_locs.sum().item()=}")
+
+            
+            x_gpu = req.host_ids.to(x0.device) # FULL S
+            x0_full = x_gpu.clone() # FULL S
+            x0_full[req.cached_len:req.device_len] = x0 # INPUT S
+            logger.debug_rank0(f"{req.device_len=}, {req.cached_len=}, {req.active_range=}, {x0.shape=}, {transfer_locs.shape=}, {req.host_ids.shape=}")
+            x_gpu[transfer_locs] = x0_full[transfer_locs] # Full S
+            x_write = x_gpu[req.active_range[0]: req.active_range[1]] # Active (Write) S.
+            out_tokens_list.append(x_write)
+            logger.debug_rank0(f"{x_write=}")
+
+
+        out_tokens_gpu = torch.cat(out_tokens_list, dim=0)
+        out_tokens_cpu = out_tokens_gpu.to("cpu", non_blocking=True)
+            
+            
+        # for req in batch.reqs:
+            # req.complete_one()
+        # next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
+        # next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
+        copy_done_event = torch.cuda.Event()
+        copy_done_event.record()
+        return ForwardOutput(out_tokens_gpu, out_tokens_cpu, copy_done_event)
+ 
     def shutdown(self) -> None:
         self.graph_runner.destroy_cuda_graphs()
         torch.distributed.destroy_process_group()

@@ -15,7 +15,7 @@ class D3LLMConfig(BaseDLLMConfig):
     accept_threshold: float = 0.5        # Threshold to unmask a token
     block_add_threshold: float = 0.5     # Threshold to add a new block for parallel unmasking
     activate_threshold: float = 0.5      # If the previous block's decoded tokens exceed the threshold, mark the current block as fully active (greedy unmask)
-    cache_delay: int = 10000             # Number of forward pass before the current block is commited to cache
+    cache_delay: int = 4             # Number of forward pass before the current block is commited to cache
     refresh_interval: int = 10000        # Number of forward pass before fully refresh the kvcache
 
 
